@@ -13,6 +13,10 @@
 #include <sys/time.h>
 #include <time.h>
 #include <fcntl.h>
+#elif defined(_WIN32)
+#include <windows.h>
+#include <chrono>
+#include <thread>
 #else
 #include <sys/inotify.h>
 #include <sys/wait.h>
@@ -27,6 +31,21 @@ using namespace daemon_utils;
 pid_t daemon_launcher::start() {
     std::string cwd = get_cwd();
     std::vector<std::string> args = get_arguments();
+#ifdef _WIN32
+    std::string cmdline;
+    for (auto& a : args) {
+        if (!cmdline.empty())
+            cmdline += ' ';
+        cmdline += '"' + a + '"';
+    }
+    STARTUPINFOA si{};
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessA(args[0].c_str(), &cmdline[0], nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, cwd.empty() ? nullptr : cwd.c_str(), &si, &pi))
+        throw std::runtime_error("CreateProcess failed");
+    CloseHandle(pi.hThread);
+    return static_cast<pid_t>(pi.dwProcessId);
+#else
     pid_t ret;
     if (!(ret = fork())) {
         setsid();
@@ -43,11 +62,17 @@ pid_t daemon_launcher::start() {
     if (ret < 0)
         throw std::runtime_error("fork failed");
     return ret;
+#endif
 }
 
 void daemon_launcher::open(simpleipc::client::service_client_impl& impl) {
     struct stat s;
-    if (!stat(service_path.c_str(), &s) && S_ISSOCK(s.st_mode)) {
+#ifdef _WIN32
+    bool exists = !stat(service_path.c_str(), &s);
+#else
+    bool exists = !stat(service_path.c_str(), &s) && S_ISSOCK(s.st_mode);
+#endif
+    if (exists) {
         // try open
         try {
             impl.open(service_path);
@@ -110,6 +135,24 @@ void daemon_launcher::open(simpleipc::client::service_client_impl& impl) {
 
     close(f);
     close(kq);
+#elif defined(_WIN32)
+    // Start the service and poll for the service file to show up.
+    {
+        std::string dir = FileUtil::getParent(service_path);
+        FileUtil::mkdirRecursive(dir);
+        start();
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < deadline) {
+            struct stat s;
+            if (!stat(service_path.c_str(), &s)) {
+                try {
+                    impl.open(service_path);
+                    return;
+                } catch (std::exception&) {}
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
 #else
     // Start the service and wait for the service file to show up
     int fd = inotify_init();
